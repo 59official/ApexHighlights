@@ -280,6 +280,12 @@ internal static class Program
                     gArg?["--game=".Length..], oArg?["--out=".Length..]);
             }
 
+            if (args.Any(a => a == "--rescue-test"))
+            {
+                var sample = args.FirstOrDefault(a => a.StartsWith("--sample=", StringComparison.OrdinalIgnoreCase));
+                return RescueTest.Run(sample is null ? null : sample[9..]);
+            }
+
             if (args.Any(a => a == "--enc-test"))
                 return EncTest.Run(2560, 1440, 180, Path.Combine(Paths.Captures, "enc_test"));
 

@@ -251,6 +251,7 @@ public sealed class BannerEngine
     public Detection ScoreScaled(ReadOnlySpan<byte> band, Detection best)
     {
         if (band.Length != _bw * _bh) return best;
+        LastScalePct = 0;
         var hp = HighPass(band, _bw, _bh);
         var (ii1, ii2) = Integral2(hp, _bw, _bh);
         int iw = _bw + 1;
@@ -260,8 +261,32 @@ public sealed class BannerEngine
             foreach (var t in Variant(pct))
             {
                 var (sc, x, y) = ScoreOne(hp, ii1, ii2, iw, t);
-                if (sc > best.Score) best = new Detection(t.Label, sc, x, y, Th(t));
+                if (sc > best.Score) { best = new Detection(t.Label, sc, x, y, Th(t)); LastScalePct = pct; }
             }
+        }
+        return best;
+    }
+
+    /// <summary>
+    /// 上一次 <see cref="ScoreScaled"/> 里胜出的尺度（0 = 原图那套没被超过）。
+    /// 调用方靠它把「这局游戏实际是多大的横幅」记下来，后面直接按这个尺度扫。
+    /// </summary>
+    public int LastScalePct { get; private set; }
+
+    /// <summary>只按某一个尺度扫一遍（100 或 0 用原图）。学到尺度之后主扫走这条路。</summary>
+    public Detection ScoreAt(ReadOnlySpan<byte> band, int pct)
+    {
+        if (band.Length != _bw * _bh) return new Detection(Profile.Templates[0].Label, 0f, 0, 0, 0.7f);
+        var list = pct is 0 or 100 ? _base : Variant(pct);
+        var hp = HighPass(band, _bw, _bh);
+        var (ii1, ii2) = Integral2(hp, _bw, _bh);
+        int iw = _bw + 1;
+        var first = Profile.Templates[0];
+        var best = new Detection(first.Label, 0f, 0, 0, Th(first));
+        foreach (var t in list)
+        {
+            var (sc, x, y) = ScoreOne(hp, ii1, ii2, iw, t);
+            if (sc > best.Score) best = new Detection(t.Label, sc, x, y, Th(t));
         }
         return best;
     }

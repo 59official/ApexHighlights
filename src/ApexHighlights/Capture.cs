@@ -76,10 +76,22 @@ internal sealed class Capture : IDisposable
     private long _audioBytes;
     /// <summary>静音补齐线程的开关。不能复用 _stop —— 那个一关就再也开不起来了。</summary>
     private volatile bool _audioFillRun;
+    /// <summary>
+    /// 学会的横幅尺度（0 = 没学到）。补扫一旦在某个尺度上命中，就记住它，
+    /// 之后主扫直接用这个尺度 —— 否则 4K 这种「尺度和模板差两成」的机器
+    /// 每帧都要补扫 4 档，白烧 CPU。
+    /// </summary>
+    private int _learnedScalePct;
     /// <summary>环形容量（秒）：运行期重开音轨时要按同样的容量重建 AudioRing。</summary>
     private int _ringCapacitySec = 90;
-    /// <summary>灰区下界：低于这个分数连「像横幅」都算不上，不值得补扫其它尺度。</summary>
-    private const float GrayFloor = 0.40f;      // 灰区下限：再低就是噪声，补扫纯浪费
+    /// <summary>
+    /// 灰区下界：低于这个分数连「像横幅」都算不上，不值得补扫其它尺度。
+    ///
+    /// 原来是 0.40 —— 1440p/1080p 下够用，但 4K 屏幕如果游戏没把 HUD 按分辨率线性放大，
+    /// 横幅和模板差两成尺度时分数只有 0.31，落在 0.40 以下就永远不补扫，表现为「4K 识别不出来」。
+    /// 历史 4129 帧的噪声最高 0.1923，所以 0.20 仍在噪声之上。
+    /// </summary>
+    private const float GrayFloor = 0.20f;
     /// <summary>
     /// 音轨档位，和 <see cref="CapturePolicy.Audio"/> 同义。外面只改这个 + <see cref="SetAudioMode"/>，
     /// 不要直接摸那几个采集源。
@@ -104,6 +116,8 @@ internal sealed class Capture : IDisposable
     public event Action<ClipKind, double>? ClipSaved;
 
     private long _frames, _samples, _hits, _encoded, _droppedFrames, _totalMs;
+    /// <summary>本场最高的检测分数（复位前）。「识别不出来」时靠它区分「分数低」还是「根本没信号」。</summary>
+    private float _peakScore;
     private long _limiterDrops, _capDrops, _queueDrops, _poolCreated;
     private long _lastAcceptedMs = long.MinValue;   // 帧限流用（见 OnFrame）
     public bool HasFiredFake { get; private set; }
@@ -999,6 +1013,13 @@ internal sealed class Capture : IDisposable
 
                 var sw = Stopwatch.StartNew();
                 var det = _eng.Score(_band);
+                // 学到过尺度（比如 4K 下横幅只有模板的 80%）就先按它扫一遍，
+                // 命中就不用再走灰区补扫，稳态成本还是一档。
+                if (_eng.HudScalePct == 0 && _learnedScalePct > 0 && det.Score < det.Threshold)
+                {
+                    var alt = _eng.ScoreAt(_band, _learnedScalePct);
+                    if (alt.Score > det.Score) det = alt;
+                }
 
                 // 灰区补扫（用户没指定 HUD 缩放时才做）：横幅肯定在，只是尺度对不上。
                 //
@@ -1013,12 +1034,18 @@ internal sealed class Capture : IDisposable
                         _lastGrayMs = now;
                         _grayScans++;
                         det = _eng.ScoreScaled(_band, det);
+                        if (det.Score >= det.Threshold && _eng.LastScalePct > 0 && _eng.LastScalePct != _learnedScalePct)
+                        {
+                            _learnedScalePct = _eng.LastScalePct;
+                            Log.Write($"[hud] 横幅尺度自动校准为 {_learnedScalePct}%（分数 {det.Score:F2}），以后主扫按这个尺度跑");
+                        }
                     }
                 }
                 else _grayStreak = 0;
                 sw.Stop();
                 _samples++; _totalMs += sw.ElapsedMilliseconds;
 
+                if (det.Score > _peakScore) _peakScore = det.Score;
                 bool above = det.Score >= det.Threshold;
                 bool newHit = above && !_wasAbove && now - _lastHitMs >= (long)_prof.MinGapMs;
                 if (_bannerReview is { } review)
@@ -1534,7 +1561,7 @@ internal sealed class Capture : IDisposable
         _ => "",   // 击倒（默认种类）与未识别都不加后缀，保持 v1 的老命名
     };
 
-    private static unsafe void ExtractGray(byte* src, int pitch, int bw, int bh, byte[] gray, int width, int height)
+    internal static unsafe void ExtractGray(byte* src, int pitch, int bw, int bh, byte[] gray, int width, int height)
     {
         int Luma(int x, int y)
         {
@@ -1547,6 +1574,35 @@ internal sealed class Capture : IDisposable
             for (int y = 0; y < bh; y++)
                 for (int x = 0; x < bw; x++)
                     gray[y * width + x] = (byte)Luma(x, y);
+            return;
+        }
+
+        // 缩小用面积平均，放大用双线性。
+        //
+        // 双线性在 1.5 倍这种「整数不吃、分数也不整」的比例上会成片丢行：横幅是细白字，
+        // 丢一行笔画就断，NCC 分数直接掉到 0.3 以下 —— 4K 上「识别不出来」就是这么来的。
+        // 面积平均把每个目标像素对应的源像素块整个摊平，笔画能量守恒。
+        bool shrink = bw > width || bh > height;
+        if (shrink)
+        {
+            for (int y = 0; y < height; y++)
+            {
+                int sy0 = (int)((long)y * bh / height);
+                int sy1 = (int)(((long)(y + 1) * bh + height - 1) / height);
+                if (sy1 <= sy0) sy1 = sy0 + 1;
+                if (sy1 > bh) sy1 = bh;
+                for (int x = 0; x < width; x++)
+                {
+                    int sx0 = (int)((long)x * bw / width);
+                    int sx1 = (int)(((long)(x + 1) * bw + width - 1) / width);
+                    if (sx1 <= sx0) sx1 = sx0 + 1;
+                    if (sx1 > bw) sx1 = bw;
+                    int sum = 0, n = 0;
+                    for (int sy = sy0; sy < sy1; sy++)
+                        for (int sx = sx0; sx < sx1; sx++) { sum += Luma(sx, sy); n++; }
+                    gray[y * width + x] = (byte)((sum + n / 2) / n);
+                }
+            }
             return;
         }
 
@@ -1595,7 +1651,8 @@ internal sealed class Capture : IDisposable
     {
         var s = $"帧={_frames} 采样={_samples} 事件={_hits} 近失={_nearCount} 灰扫={_grayScans}";
         if (SaveNearFrames) s += $" 近失留图={Volatile.Read(ref _nearSaved)}";
-        if (_samples > 0) s += $" 检测={(_totalMs / (double)_samples):F1}ms";
+        if (_samples > 0) s += $" 检测={(_totalMs / (double)_samples):F1}ms 峰={_peakScore:F2}";
+        if (_learnedScalePct > 0) s += $" 尺度={_learnedScalePct}%";
         var enc = _enc;                       // 改码率会换实例，只读一次，免得拼出半个旧半个新
         if (enc is not null)
         {
