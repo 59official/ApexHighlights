@@ -142,7 +142,7 @@ public sealed class DetectPolicy
     }
 
     /// <summary>HUD 缩放档位：0 = 自动（灰区补扫），其余是用户明确选的百分比。</summary>
-    public static readonly int[] HudScales = { 0, 80, 90, 100, 110, 120 };
+    public static readonly int[] HudScales = { 0, 70, 80, 90, 100, 110, 120, 130 };
 
     public static string HudLabel(int pct) => pct == 0 ? "自动（推荐）" : $"{pct}%";
 

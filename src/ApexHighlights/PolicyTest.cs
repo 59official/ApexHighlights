@@ -98,7 +98,7 @@ internal static class PolicyTest
             fail += Check("读回来还是 110%", DetectPolicy.Load(cfg).HudScalePct == 110);
             File.WriteAllText(cfg, """{ "HudScalePct": 37 }""");
             fail += Check("乱填的缩放值退回「自动」", DetectPolicy.Load(cfg).HudScalePct == 0);
-            fail += Check("档位表含 0/80/90/100/110/120", DetectPolicy.HudScales.Length == 6 && DetectPolicy.HudScales[0] == 0);
+            fail += Check("档位表含 0/70/80/90/100/110/120/130", DetectPolicy.HudScales.Length == 8 && DetectPolicy.HudScales[0] == 0 && Array.IndexOf(DetectPolicy.HudScales, 70) > 0 && Array.IndexOf(DetectPolicy.HudScales, 130) > 0);
 
             var settings = DetectPolicy.Load(cfg);
             fail += Check("老配置自动读取 Apex 分辨率，近失图默认关",

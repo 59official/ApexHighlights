@@ -91,7 +91,7 @@ internal sealed class Capture : IDisposable
     /// 横幅和模板差两成尺度时分数只有 0.31，落在 0.40 以下就永远不补扫，表现为「4K 识别不出来」。
     /// 历史 4129 帧的噪声最高 0.1923，所以 0.20 仍在噪声之上。
     /// </summary>
-    private const float GrayFloor = 0.20f;
+    internal const float GrayFloor = 0.20f;
     /// <summary>
     /// 音轨档位，和 <see cref="CapturePolicy.Audio"/> 同义。外面只改这个 + <see cref="SetAudioMode"/>，
     /// 不要直接摸那几个采集源。
@@ -180,6 +180,8 @@ internal sealed class Capture : IDisposable
     private long _lastDiagnosticCleanupMs = -1;
     private int _grayScans;        // 灰区补扫实际跑了几轮（诊断用：跑太多说明灰区门槛太低）
     private int _grayStreak;
+    /// <summary>连续几次补扫都没扫出结果。用来把重试间隔 150→300→600ms 逐步拉开。</summary>
+    private int _sweepMiss;
     private long _lastGrayMs = -1000;
     private string _err = "";
     private string _encErr = "";
@@ -1012,36 +1014,7 @@ internal sealed class Capture : IDisposable
                 }
 
                 var sw = Stopwatch.StartNew();
-                var det = _eng.Score(_band);
-                // 学到过尺度（比如 4K 下横幅只有模板的 80%）就先按它扫一遍，
-                // 命中就不用再走灰区补扫，稳态成本还是一档。
-                if (_eng.HudScalePct == 0 && _learnedScalePct > 0 && det.Score < det.Threshold)
-                {
-                    var alt = _eng.ScoreAt(_band, _learnedScalePct);
-                    if (alt.Score > det.Score) det = alt;
-                }
-
-                // 灰区补扫（用户没指定 HUD 缩放时才做）：横幅肯定在，只是尺度对不上。
-                //
-                // 为什么要三条件：补扫一轮 = 4 档 × 3 张模板 = 12 遍 NCC。真机日志里
-                // 命中率明明很高，检测却平均 28ms/帧 —— 横幅淡出、半截露出、别的 UI 文字
-                // 都会掉进灰区，那几帧每帧都白扫 12 遍。所以要求「连续两帧都在灰区」
-                // （瞬间的噪声过不了）且「距上次补扫 ≥150ms」（一段横幅最多补几次）。
-                if (_eng.HudScalePct == 0 && det.Score >= GrayFloor && det.Score < det.Threshold)
-                {
-                    if (++_grayStreak >= 2 && now - _lastGrayMs >= 150)
-                    {
-                        _lastGrayMs = now;
-                        _grayScans++;
-                        det = _eng.ScoreScaled(_band, det);
-                        if (det.Score >= det.Threshold && _eng.LastScalePct > 0 && _eng.LastScalePct != _learnedScalePct)
-                        {
-                            _learnedScalePct = _eng.LastScalePct;
-                            Log.Write($"[hud] 横幅尺度自动校准为 {_learnedScalePct}%（分数 {det.Score:F2}），以后主扫按这个尺度跑");
-                        }
-                    }
-                }
-                else _grayStreak = 0;
+                var det = Detect(now);
                 sw.Stop();
                 _samples++; _totalMs += sw.ElapsedMilliseconds;
 
@@ -1120,6 +1093,63 @@ internal sealed class Capture : IDisposable
                 Volatile.Write(ref _nearBusy, 0);
             }
         });
+    }
+
+    /// <summary>
+    /// 一帧的检测：先按「当前该用的尺度」扫一遍，不够再走灰区补扫。
+    ///
+    /// 尺度有三个来源，优先级从高到低：用户显式选的（HudScalePct）、这一局学到过的
+    /// （_learnedScalePct）、原图（100）。
+    ///
+    /// 为什么学到之后主扫直接换成那个尺度：4K 下横幅常常只有模板的 80%，若每帧都先扫
+    /// 100% 再补扫 80%，等于稳态两遍；换过来之后稳态只扫一遍，只有「横幅大小又变了」
+    /// 这种罕见情况才会回到 100% 重试。
+    /// </summary>
+    // 注意：Capture 内部也有个同名的私有 Detection（带 Ms/BandPath），
+    // 不加命名空间前缀的话这里会被解析成那个，编译报「没有 Threshold」。
+    private ApexHighlights.Detection Detect(long now)
+    {
+        int primary = _eng.HudScalePct != 0 ? _eng.HudScalePct
+                    : _learnedScalePct > 0 ? _learnedScalePct
+                    : 100;
+        var det = _eng.ScoreAt(_band, primary);
+
+        // 学到的尺度没中、但分数落在中段：横幅大小可能变了（换分辨率 / 改了 HUD 缩放），
+        // 回原图尺度再试一次。噪声到不了 0.20，所以平时不会多扫。
+        if (_eng.HudScalePct == 0 && primary != 100 && det.Score >= GrayFloor && det.Score < det.Threshold)
+        {
+            var baseline = _eng.Score(_band);
+            if (baseline.Score > det.Score) det = baseline;
+        }
+
+        // 灰区补扫（用户没指定 HUD 缩放时才做）：横幅肯定在，只是尺度对不上。
+        //
+        // 为什么要三条件：补扫一轮 = 4 档 × 3 张模板 = 12 遍 NCC。真机日志里
+        // 命中率明明很高，检测却平均 28ms/帧 —— 横幅淡出、半截露出、别的 UI 文字
+        // 都会掉进灰区，那几帧每帧都白扫 12 遍。所以要求「连续两帧都在灰区」
+        // （瞬间的噪声过不了）且「距上次补扫 ≥150ms」（一段横幅最多补几次）。
+        if (_eng.HudScalePct == 0 && det.Score >= GrayFloor && det.Score < det.Threshold)
+        {
+            // 补扫没救回来的话，下一次间隔翻倍（150 → 300 → 600ms 封顶）：
+            // 灰区下限从 0.40 降到 0.20 之后，噪声（历史最高 0.1923）离下限很近，
+            // 不能让它按 150ms 一直白扫 12 遍 NCC。
+            long gap = 150L << Math.Min(2, _sweepMiss);
+            if (++_grayStreak >= 2 && now - _lastGrayMs >= gap)
+            {
+                _lastGrayMs = now;
+                _grayScans++;
+                det = _eng.ScoreScaled(_band, det);
+                if (det.Score >= det.Threshold) _sweepMiss = 0; else _sweepMiss++;
+                if (det.Score >= det.Threshold && det.ScalePct > 0 && det.ScalePct != _learnedScalePct)
+                {
+                    _learnedScalePct = det.ScalePct;
+                    Log.Write($"[hud] 横幅尺度自动校准为 {_learnedScalePct}%（分数 {det.Score:F2}），以后主扫按这个尺度跑");
+                }
+            }
+        }
+        else _grayStreak = 0;
+
+        return det;
     }
 
     /// <summary>只把条带小区域从 GPU 拷进小 staging 再回读（检测用，10fps）。</summary>
@@ -1577,50 +1607,68 @@ internal sealed class Capture : IDisposable
             return;
         }
 
-        // 缩小用面积平均，放大用双线性。
+        // 逐轴决定用哪种重采样：
+        //   这一轴在缩小 → 面积平均（把落进这个目标像素的源像素整块摊平，细笔画不掉能量）
+        //   这一轴在放大 → 双线性
         //
-        // 双线性在 1.5 倍这种「整数不吃、分数也不整」的比例上会成片丢行：横幅是细白字，
-        // 丢一行笔画就断，NCC 分数直接掉到 0.3 以下 —— 4K 上「识别不出来」就是这么来的。
-        // 面积平均把每个目标像素对应的源像素块整个摊平，笔画能量守恒。
-        bool shrink = bw > width || bh > height;
-        if (shrink)
-        {
-            for (int y = 0; y < height; y++)
-            {
-                int sy0 = (int)((long)y * bh / height);
-                int sy1 = (int)(((long)(y + 1) * bh + height - 1) / height);
-                if (sy1 <= sy0) sy1 = sy0 + 1;
-                if (sy1 > bh) sy1 = bh;
-                for (int x = 0; x < width; x++)
-                {
-                    int sx0 = (int)((long)x * bw / width);
-                    int sx1 = (int)(((long)(x + 1) * bw + width - 1) / width);
-                    if (sx1 <= sx0) sx1 = sx0 + 1;
-                    if (sx1 > bw) sx1 = bw;
-                    int sum = 0, n = 0;
-                    for (int sy = sy0; sy < sy1; sy++)
-                        for (int sx = sx0; sx < sx1; sx++) { sum += Luma(sx, sy); n++; }
-                    gray[y * width + x] = (byte)((sum + n / 2) / n);
-                }
-            }
-            return;
-        }
-
+        // 之前是「只要有一个轴在缩就整体走面积平均」，超宽屏（3840x1080）这种一轴缩一轴放
+        // 会把放大那一轴退化成最近邻，反而更糟。
+        var xs = AxisMap(width, bw);
+        var ys = AxisMap(height, bh);
         for (int y = 0; y < height; y++)
         {
-            double fy = (y + 0.5) * bh / height - 0.5;
-            int y0 = Math.Clamp((int)Math.Floor(fy), 0, bh - 1), y1 = Math.Min(y0 + 1, bh - 1);
-            double wy = Math.Clamp(fy - y0, 0, 1);
+            var (yi, yw) = ys[y];
             for (int x = 0; x < width; x++)
             {
-                double fx = (x + 0.5) * bw / width - 0.5;
-                int x0 = Math.Clamp((int)Math.Floor(fx), 0, bw - 1), x1 = Math.Min(x0 + 1, bw - 1);
-                double wx = Math.Clamp(fx - x0, 0, 1);
-                double v = (Luma(x0, y0) * (1 - wx) + Luma(x1, y0) * wx) * (1 - wy)
-                         + (Luma(x0, y1) * (1 - wx) + Luma(x1, y1) * wx) * wy;
-                gray[y * width + x] = (byte)Math.Clamp((int)Math.Round(v), 0, 255);
+                var (xi, xw) = xs[x];
+                double sum = 0, wsum = 0;
+                for (int j = 0; j < yi.Length; j++)
+                {
+                    for (int i = 0; i < xi.Length; i++)
+                    {
+                        double w = yw[j] * xw[i];
+                        if (w == 0) continue;
+                        sum += w * Luma(xi[i], yi[j]);
+                        wsum += w;
+                    }
+                }
+                gray[y * width + x] = (byte)Math.Clamp((int)Math.Round(sum / wsum), 0, 255);
             }
         }
+    }
+
+    /// <summary>
+    /// 一条轴的采样表：目标第 i 个像素要取哪些源下标、各占多少权重。
+    /// 缩小给等权的一整块，放大给双线性的两个点。
+    /// </summary>
+    private static (int[] Idx, double[] Weight)[] AxisMap(int dst, int src)
+    {
+        var map = new (int[], double[])[dst];
+        for (int i = 0; i < dst; i++)
+        {
+            if (src >= dst)
+            {
+                int s0 = (int)((long)i * src / dst);
+                int s1 = (int)(((long)(i + 1) * src + dst - 1) / dst);
+                if (s1 <= s0) s1 = s0 + 1;
+                if (s1 > src) s1 = src;
+                int n = s1 - s0;
+                var idx = new int[n];
+                var w = new double[n];
+                for (int k = 0; k < n; k++) { idx[k] = s0 + k; w[k] = 1.0 / n; }
+                map[i] = (idx, w);
+            }
+            else
+            {
+                double f = (i + 0.5) * src / dst - 0.5;
+                int i0 = (int)Math.Floor(f), i1 = i0 + 1;
+                double wi = f - i0;
+                if (i0 < 0) { i0 = 0; i1 = 0; wi = 0; }
+                else if (i1 > src - 1) { i1 = src - 1; i0 = Math.Min(i0, i1); wi = 0; }
+                map[i] = (new[] { i0, i1 }, new[] { 1 - wi, wi });
+            }
+        }
+        return map;
     }
 
     /// <summary>把 BGRA 缓冲写成 BMP（自下而上）。</summary>

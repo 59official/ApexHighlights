@@ -16,8 +16,6 @@ namespace ApexHighlights;
 /// </summary>
 internal static class RescueTest
 {
-    private const int BandW = 1280, BandH = 120;
-
     public static int Run(string? samplePath = null)
     {
         var path = samplePath ?? FindSample();
@@ -28,17 +26,17 @@ internal static class RescueTest
         }
 
         var prof = GameProfile.Load(GameProfile.ResolvePath("apex"));
-        var engine = new BannerEngine(prof, BandW, BandH);
-        float th = prof.Templates[0].Threshold;
-        Console.WriteLine($"[1] 样例 {Path.GetFileName(path)}，阈值 {th:F2}");
-
         int bad = 0;
+
         using var src = new Bitmap(path);
-        if (src.Width != BandW || src.Height != BandH)
-        {
-            Console.WriteLine($"[X] 样例不是 {BandW}x{BandH}，是 {src.Width}x{src.Height}");
-            return 5;
-        }
+        // 条带尺寸跟着样例走：0.8.24 之后顶部多留了 40px，样例是 1280x160 而不是 1280x120
+        int BandW = src.Width, BandH = src.Height;
+        var engine = new BannerEngine(prof, BandW, BandH);
+        // 用生产口径的阈值（Capture 里是 eng.Apply(detect) 把 ThresholdOverride 设成 0.70），
+        // 不是模板自带的 0.60 —— 否则自检比线上宽松，测过的等于没测。
+        engine.Apply(new DetectPolicy());
+        float th = engine.EffectiveThreshold;
+        Console.WriteLine($"[1] 样例 {Path.GetFileName(path)}，条带 {BandW}x{BandH}，阈值 {th:F2}");
 
         // ① 原图
         var gray = Extract(src, BandW, BandH);
@@ -50,20 +48,21 @@ internal static class RescueTest
         {
             var g4k = Extract(big, BandW, BandH);
             var d4k = engine.Score(g4k);
-            bad += Check("4K 等比缩放后", d4k.Score >= 0.80f, $"score={d4k.Score:F3}");
+            bad += Check("4K 等比缩放后", d4k.Score >= th - 0.10f, $"score={d4k.Score:F3}");
         }
 
         // ③ 4K 但 HUD 没线性放大：等效 0.8 倍模板大小
-        using (var small = Letterbox(src, 0.8f))
+        using (var small = Letterbox(src, 0.8f, BandW, BandH))
         {
             var graySmall = Extract(small, BandW, BandH);
             var baseDet = engine.Score(graySmall);
-            bool inGray = baseDet.Score >= 0.20f && baseDet.Score < th;
+            // 用生产代码里的同一个下限，别在这里另抄一个 0.20 —— 下限一改，这条断言就该跟着动
+            bool inGray = baseDet.Score >= Capture.GrayFloor && baseDet.Score < th;
             bad += Check("0.8 倍时落在灰区（≥0.20 且 < 阈值）", inGray, $"score={baseDet.Score:F3}");
 
             var resc = engine.ScoreScaled(graySmall, baseDet);
-            bad += Check("灰区补扫救回来", resc.Score >= th, $"score={resc.Score:F3} 尺度={engine.LastScalePct}%");
-            bad += Check("补扫认出的尺度是 80%", engine.LastScalePct == 80, $"实际 {engine.LastScalePct}%");
+            bad += Check("灰区补扫救回来", resc.Score >= th, $"score={resc.Score:F3} 尺度={resc.ScalePct}%");
+            bad += Check("补扫认出的尺度是 80%", resc.ScalePct == 80, $"实际 {resc.ScalePct}%");
 
             var learned = engine.ScoreAt(graySmall, 80);
             bad += Check("学到 80% 后主扫也能中", learned.Score >= th, $"score={learned.Score:F3}");
@@ -95,7 +94,7 @@ internal static class RescueTest
         return bmp;
     }
 
-    private static Bitmap Letterbox(Bitmap src, float k)
+    private static Bitmap Letterbox(Bitmap src, float k, int BandW, int BandH)
     {
         int w = (int)(BandW * k), h = (int)(BandH * k);
         var bmp = new Bitmap(BandW, BandH, PixelFormat.Format32bppArgb);

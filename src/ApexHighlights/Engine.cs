@@ -102,7 +102,8 @@ public sealed class BannerTemplate
 }
 
 /// <summary>一次打分的结果。</summary>
-public readonly record struct Detection(string Label, float Score, int X, int Y, float Threshold);
+/// <param name="ScalePct">这一分是在哪个模板尺度上量出来的（100 = 原图，80/90/110/120 = 缩放档）。</param>
+public readonly record struct Detection(string Label, float Score, int X, int Y, float Threshold, int ScalePct = 100);
 
 /// <summary>
 /// 通用 banner 检测器：高通滤波 + 归一化互相关（NCC），多模板取最高分。
@@ -251,48 +252,45 @@ public sealed class BannerEngine
     public Detection ScoreScaled(ReadOnlySpan<byte> band, Detection best)
     {
         if (band.Length != _bw * _bh) return best;
-        LastScalePct = 0;
         var hp = HighPass(band, _bw, _bh);
         var (ii1, ii2) = Integral2(hp, _bw, _bh);
-        int iw = _bw + 1;
-
         foreach (var pct in AutoScales)
         {
-            foreach (var t in Variant(pct))
-            {
-                var (sc, x, y) = ScoreOne(hp, ii1, ii2, iw, t);
-                if (sc > best.Score) { best = new Detection(t.Label, sc, x, y, Th(t)); LastScalePct = pct; }
-            }
+            var d = ScoreTemplates(Variant(pct), hp, ii1, ii2, pct);
+            if (d.Score > best.Score) best = d;      // 胜出的分数自己带着尺度（Detection.ScalePct）
         }
         return best;
     }
-
-    /// <summary>
-    /// 上一次 <see cref="ScoreScaled"/> 里胜出的尺度（0 = 原图那套没被超过）。
-    /// 调用方靠它把「这局游戏实际是多大的横幅」记下来，后面直接按这个尺度扫。
-    /// </summary>
-    public int LastScalePct { get; private set; }
 
     /// <summary>只按某一个尺度扫一遍（100 或 0 用原图）。学到尺度之后主扫走这条路。</summary>
     public Detection ScoreAt(ReadOnlySpan<byte> band, int pct)
     {
-        if (band.Length != _bw * _bh) return new Detection(Profile.Templates[0].Label, 0f, 0, 0, 0.7f);
-        var list = pct is 0 or 100 ? _base : Variant(pct);
+        if (band.Length != _bw * _bh)
+            throw new ArgumentException($"band 必须是 {_bw}x{_bh}，实际 {band.Length}");
         var hp = HighPass(band, _bw, _bh);
         var (ii1, ii2) = Integral2(hp, _bw, _bh);
-        int iw = _bw + 1;
-        var first = Profile.Templates[0];
-        var best = new Detection(first.Label, 0f, 0, 0, Th(first));
-        foreach (var t in list)
-        {
-            var (sc, x, y) = ScoreOne(hp, ii1, ii2, iw, t);
-            if (sc > best.Score) best = new Detection(t.Label, sc, x, y, Th(t));
-        }
-        return best;
+        return ScoreTemplates(TemplatesFor(pct), hp, ii1, ii2, pct is 0 or 100 ? 100 : pct);
     }
 
     /// <summary>自动模式下补扫的档位（Apex 的 HUD 缩放常见档就在这一圈）。</summary>
-    private static readonly int[] AutoScales = { 80, 90, 110, 120 };
+    private static readonly int[] AutoScales = { 70, 80, 90, 110, 120, 130 };
+
+    /// <summary>0/100 用原图那套模板，其它档按比例重采样（结果缓存）。</summary>
+    private List<BannerTemplate> TemplatesFor(int pct) => pct is 0 or 100 ? _base : Variant(pct);
+
+    /// <summary>三个入口共用的打分主体：高通 / 积分图由调用方算好传进来，免得一帧算四遍。</summary>
+    private Detection ScoreTemplates(List<BannerTemplate> tpl, float[] hp, double[] ii1, double[] ii2, int pct)
+    {
+        int iw = _bw + 1;
+        var first = Profile.Templates[0];
+        var best = new Detection(first.Label, 0f, 0, 0, Th(first), pct);
+        foreach (var t in tpl)
+        {
+            var (s, x, y) = ScoreOne(hp, ii1, ii2, iw, t);
+            if (s > best.Score) best = new Detection(t.Label, s, x, y, Th(t), pct);
+        }
+        return best;
+    }
 
     /// <summary>对一条 band（灰度、行优先 bw*bh）打分，返回最高分的模板、分数与左上角坐标。</summary>
     public Detection Score(ReadOnlySpan<byte> band)
@@ -302,16 +300,7 @@ public sealed class BannerEngine
 
         var hp = HighPass(band, _bw, _bh);
         var (ii1, ii2) = Integral2(hp, _bw, _bh);
-        int iw = _bw + 1;
-
-        var first = Profile.Templates[0];
-        var best = new Detection(first.Label, 0f, 0, 0, Th(first));
-        foreach (var t in _tpl)
-        {
-            var (s, x, y) = ScoreOne(hp, ii1, ii2, iw, t);
-            if (s > best.Score) best = new Detection(t.Label, s, x, y, Th(t));
-        }
-        return best;
+        return ScoreTemplates(_tpl, hp, ii1, ii2, 100);
     }
 
     /// <summary>某个模板实际生效的阈值：用户覆盖优先，否则用模板自带的。</summary>

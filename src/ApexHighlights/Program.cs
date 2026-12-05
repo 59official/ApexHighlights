@@ -280,6 +280,11 @@ internal static class Program
                     gArg?["--game=".Length..], oArg?["--out=".Length..]);
             }
 
+            var rescueArg = args.FirstOrDefault(a => a.StartsWith("--rescue-test", StringComparison.OrdinalIgnoreCase));
+            if (rescueArg is not null)
+                return RescueTest.Run(rescueArg.Length > "--rescue-test=".Length
+                    ? rescueArg["--rescue-test=".Length..]
+                    : null);
             if (args.Any(a => a == "--rescue-test"))
             {
                 var sample = args.FirstOrDefault(a => a.StartsWith("--sample=", StringComparison.OrdinalIgnoreCase));
