@@ -348,7 +348,21 @@ internal static class Program
                 var gcodec = args.Any(a => string.Equals(a, "--codec=hevc", StringComparison.OrdinalIgnoreCase))
                     ? VideoCodec.Hevc : VideoCodec.H264;
                 Console.WriteLine($"[0b] codec={VideoCodecs.Label(gcodec)}");
-                return GpuTest.Run(2560, 1440, 180, Path.Combine(Paths.Captures, "gpu_test"), gcodec);
+                // 分辨率可以覆盖：想在本机验证 4K 采集链路（VideoProcessor 枚举、NVENC 4K、
+                // mp4 样本表）而手边没有 4K 显示器时，用 --gpu-size=3840x2160。
+                int gw = 2560, gh = 1440;
+                var gs = args.FirstOrDefault(a => a.StartsWith("--gpu-size=", StringComparison.OrdinalIgnoreCase));
+                if (gs is not null)
+                {
+                    var p2 = gs[11..].Split('x', 'X');
+                    if (p2.Length == 2 && int.TryParse(p2[0], out var aW) && int.TryParse(p2[1], out var aH))
+                    {
+                        gw = aW; gh = aH;
+                    }
+                    else Console.WriteLine("[!] --gpu-size 格式不对（要 3840x2160 这种），按 2560x1440 跑");
+                }
+                Console.WriteLine($"[0c] size={gw}x{gh}");
+                return GpuTest.Run(gw, gh, 180, Path.Combine(Paths.Captures, "gpu_test"), gcodec);
             }
 
             // 阈值回归：拿历史 band 图重跑检测器，确认某档阈值既挡掉误判又不误杀真命中
