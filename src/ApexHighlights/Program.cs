@@ -280,6 +280,39 @@ internal static class Program
                     gArg?["--game=".Length..], oArg?["--out=".Length..]);
             }
 
+            // 几何探针：给采集窗口尺寸（可再给游戏内渲染尺寸），打印检测区几何 + 是否越界。
+            var layoutArg = args.FirstOrDefault(a => a.StartsWith("--layout-probe=", StringComparison.OrdinalIgnoreCase));
+            if (layoutArg is not null)
+            {
+                var geo = layoutArg[15..].Split('x', 'X');
+                var gameArg = args.FirstOrDefault(a => a.StartsWith("--layout-game=", StringComparison.OrdinalIgnoreCase));
+                var gameGeo = gameArg is null ? null : gameArg[14..].Split('x', 'X');
+                if (geo.Length == 2 && int.TryParse(geo[0], out var lw) && int.TryParse(geo[1], out var lh))
+                {
+                    try
+                    {
+                        var prof = GameProfile.Load(GameProfile.ResolvePath("apex"));
+                        ApexVideoSize? auto = null;
+                        if (gameGeo is { Length: 2 } && int.TryParse(gameGeo[0], out var gw) && int.TryParse(gameGeo[1], out var gh))
+                            auto = new ApexVideoSize { Size = new PictureSize(gw, gh), WidthKey = "last_display_width", HeightKey = "last_display_height" };
+                        var lay = PictureLayout.Resolve(prof, new PictureSize(lw, lh), new PictureSettings(), auto);
+                        var b = lay.Band;
+                        // 越界检查：检测区超出采集窗口的部分一帧都采不到，命中必然为 0
+                        double sx = (double)lw / lay.BandRefWidth, sy = (double)lh / prof.RefHeight;
+                        bool oob = (b.X + b.W) * sx > lw + 1 || (b.Y + b.H) * sy > lh + 1;
+                        string gamePart = auto is null ? "" : " 游戏 " + auto.Value.Size.Width + "x" + auto.Value.Size.Height;
+                        File.AppendAllText(@"D:/played/tmp-layout.txt",
+                            "采集 " + lw + "x" + lh + "（" + string.Format("{0:F3}", (double)lw / lh) + "）" +
+                            gamePart +
+                            " → 检测区 " + b.X + "," + b.Y + " " + b.W + "x" + b.H +
+                            "，参考宽 " + lay.BandRefWidth + "（" + lay.Description + "）" +
+                            (oob ? "  [!] 检测区越界" : "  [ok] 在窗口内") + "\n");
+                    }
+                    catch (Exception ex) { File.AppendAllText(@"D:/played/tmp-layout.txt", "[probe-ex] " + ex.GetType().Name + ": " + ex.Message + "\n"); }
+                }
+                return 0;
+            }
+
             var rescueArg = args.FirstOrDefault(a => a.StartsWith("--rescue-test", StringComparison.OrdinalIgnoreCase));
             if (rescueArg is not null)
                 return RescueTest.Run(rescueArg.Length > "--rescue-test=".Length
