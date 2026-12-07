@@ -3,6 +3,13 @@ using System.Runtime.InteropServices;
 
 namespace ApexHighlights;
 
+/// <summary>发布版本号，跟 csproj 的 &lt;Version&gt; 保持一致。</summary>
+internal static class BuildInfo
+{
+    public const string Version = "0.8.25";
+}
+
+
 internal static class Program
 {
     /// <summary>

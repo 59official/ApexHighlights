@@ -466,7 +466,8 @@ internal sealed class TrayApp : ApplicationContext
                            $"录制中 {_cap.Width}×{_cap.Height} @{_fps}fps";
 
         // NotifyIcon.Text 上限 127 字符，超了会抛异常
-        var tip = "ApexHighlights\n" + s;
+        // 前面带版本号：远程排查时第一件事是确认对方装的是新版
+        var tip = "ApexHighlights " + BuildInfo.Version + "\n" + s;
         _icon.Text = tip.Length <= 127 ? tip : tip[..124] + "…";
 
         // 统计只进文件不刷控制台：5 秒一行，一天下来上千行，控制台里看着累
