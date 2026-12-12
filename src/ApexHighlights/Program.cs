@@ -6,7 +6,7 @@ namespace ApexHighlights;
 /// <summary>发布版本号，跟 csproj 的 &lt;Version&gt; 保持一致。</summary>
 internal static class BuildInfo
 {
-    public const string Version = "0.8.25";
+    public const string Version = "0.8.26";
 }
 
 
@@ -412,6 +412,9 @@ internal static class Program
             // 然后把这个「最终生效值」同时喂给采集器和托盘菜单 —— 两边显示必须一致。
             var capture = CapturePolicy.Load(cfgPath);
             if (bitrateGiven && bitrate > 0) capture.BitrateMbps = Math.Max(1, bitrate / 1_000_000);
+            // 帧率同理：命令行给了就用它，没给就跟配置文件走
+            if (fps > 0) capture.Fps = Math.Clamp(fps, CapturePolicy.FpsMin, CapturePolicy.FpsMax);
+            fps = capture.Fps;
             if (!audio) capture.Audio = AudioMode.None;
             if (!beep) capture.Notice = NoticeMode.None;
             capture = CapturePolicy.Clamp(capture);
@@ -946,7 +949,7 @@ internal static class Program
         Application.EnableVisualStyles();
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
 
-        var f = new ParamsForm(bitrate: 30, preRoll: 15, postRoll: 15, merge: 8)
+        var f = new ParamsForm(bitrate: 30, preRoll: 15, postRoll: 15, merge: 8, fps: 60)
         {
             StartPosition = FormStartPosition.Manual,
             Location = new Point(80, 80),

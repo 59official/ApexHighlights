@@ -70,6 +70,16 @@ public sealed class CapturePolicy
     public VideoCodec Codec { get; set; } = DefaultCodec;
 
     /// <summary>
+    /// 录制帧率（fps）。默认 60；上限 320 是面板给的档位，真正的天花板是游戏窗口的
+    /// 刷新率 —— 窗口跑 60Hz 的话设 320 也只录到 60。帧率翻倍时每帧分到的码率减半
+    /// （码率是 Mbps，每秒总量），所以面板副标题里提醒「帧率调高时码率也建议调高」。
+    /// </summary>
+    public int Fps { get; set; } = 60;
+
+    /// <summary>帧率滑杆的范围（用户 2026-12-12 定的档位）。</summary>
+    public const int FpsMin = 30, FpsMax = 320;
+
+    /// <summary>
     /// 用户是不是亲手选过编码。
     /// 没选过的（老配置里那条 "Codec" 是程序自己写进去的）跟着 <see cref="DefaultCodec"/> 走，
     /// 选过的一辈子记住 —— 这就是「默认值能改、用户的选择不能改」的分界线。
@@ -278,6 +288,7 @@ public sealed class CapturePolicy
             root["CodecSet"] = CodecExplicit;
             root["PreRollSec"] = PreRollSec;
             root["PostRollSec"] = PostRollSec;
+            root["Fps"] = Math.Clamp(Fps, FpsMin, FpsMax);
             root["AudioMode"] = Audio.ToString();
             root["Notice"] = Notice.ToString();
             // 老字段已经没人读了，代码里留着只会让手改配置的人以为它还有效
@@ -304,6 +315,8 @@ public sealed class CapturePolicy
         p.Codec = VideoCodecs.Normalize(p.Codec);
         if (p.PreRollSec < 0) p.PreRollSec = 0;
         if (p.PreRollSec > RollMax) p.PreRollSec = RollMax;
+        if (p.Fps < FpsMin) p.Fps = FpsMin;
+        if (p.Fps > FpsMax) p.Fps = FpsMax;
         if (p.PostRollSec < 0) p.PostRollSec = 0;
         if (p.PostRollSec > RollMax) p.PostRollSec = RollMax;
         if (!Enum.IsDefined(p.Audio)) p.Audio = AudioMode.GameOnly;

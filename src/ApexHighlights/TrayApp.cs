@@ -178,9 +178,9 @@ internal sealed class TrayApp : ApplicationContext
                         say($"点回自动之后 = {EffectiveHudScale}");
                         // 录制参数：面板现在管码率/前摇/后摇/合并四个值，走的是面板回调那条路
                         say($"改前：码率 {EffectiveBitrateMbps}Mbps，前 {EffectivePreRollSec}s，后 {EffectivePostRollSec}s，合并 {EffectiveMergeSec}s");
-                        ApplyParams(40, 12, 9, 6);
-                        say($"拖完：码率 {EffectiveBitrateMbps}Mbps，前 {EffectivePreRollSec}s，后 {EffectivePostRollSec}s，合并 {EffectiveMergeSec}s，" +
-                            $"采集器 Bitrate={(_cap?.Bitrate.ToString() ?? "无采集")} 前={(_cap?.PreRollSec.ToString() ?? "无采集")} 后={(_cap?.PostRollSec.ToString() ?? "无采集")} 合并={(_cap?.MergeMs.ToString() ?? "无采集")}ms");
+                        ApplyParams(40, 12, 9, 6, 120);
+                        say($"拖完：码率 {EffectiveBitrateMbps}Mbps，前 {EffectivePreRollSec}s，后 {EffectivePostRollSec}s，合并 {EffectiveMergeSec}s，帧率 {EffectiveFps}fps，" +
+                            $"采集器 Bitrate={(_cap?.Bitrate.ToString() ?? "无采集")} 前={(_cap?.PreRollSec.ToString() ?? "无采集")} 后={(_cap?.PostRollSec.ToString() ?? "无采集")} 合并={(_cap?.MergeMs.ToString() ?? "无采集")}ms 帧率={(_cap?.EncodedFps.ToString() ?? "无采集")}");
                         say("config.json 现在是 " +
                             (File.Exists(_cfgPath) ? string.Join(" ", File.ReadAllLines(_cfgPath)) : "(没写)"));
                         say($"音轨菜单 = {FindAudioRoot()?.Text ?? "找不到"}，改前 = {CapturePolicy.AudioLabel(_capture.Audio)}，实际在录 = {(_cap?.AudioOn.ToString() ?? "无采集")}");
@@ -210,8 +210,8 @@ internal sealed class TrayApp : ApplicationContext
                         say($"点「不提示」之后 = {FindNoticeRoot()?.Text}，配置 Notice = {_capture.Notice}");
                         ClickNotice(NoticeMode.Toast);
                         say($"点回「滑出提示」之后 = {FindNoticeRoot()?.Text}，配置 Notice = {_capture.Notice}");
-                        ApplyParams(30, 15, 15, 8);
-                        say($"恢复默认之后：码率 {EffectiveBitrateMbps}Mbps，前 {EffectivePreRollSec}s，后 {EffectivePostRollSec}s，合并 {EffectiveMergeSec}s");
+                        ApplyParams(30, 15, 15, 8, 60);
+                        say($"恢复默认之后：码率 {EffectiveBitrateMbps}Mbps，前 {EffectivePreRollSec}s，后 {EffectivePostRollSec}s，合并 {EffectiveMergeSec}s，帧率 {EffectiveFps}fps");
                         // 种类开关：关掉「助攻击倒」，看闸门真的不切片，再开回来
                         say($"种类菜单 = {FindKindsRoot()?.Text ?? "找不到"}");
                         ClickKind(ClipKind.AssistKnock, false);
@@ -652,6 +652,9 @@ internal sealed class TrayApp : ApplicationContext
     private int EffectiveBitrateMbps =>
         _cap is not null ? Math.Max(1, _cap.Bitrate / 1_000_000) : _capture.BitrateMbps;
 
+    /// <summary>当前帧率：运行中问采集器，没在录看配置。</summary>
+    private int EffectiveFps => _cap?.EncodedFps ?? _capture.Fps;
+
     private ParamsForm? _paramsForm;
 
     private void OpenPictureSettings()
@@ -706,11 +709,12 @@ internal sealed class TrayApp : ApplicationContext
             EffectivePreRollSec,
             EffectivePostRollSec,
             EffectiveMergeSec,
-            _cap?.Codec ?? _capture.Codec)
+            _cap?.Codec ?? _capture.Codec,
+            fps: EffectiveFps)
         {
             // 拖动中只改采集器（save:false），松手才写盘 —— 一次拖动不该刷几百次配置文件
-            Changed = (bitrate, pre, post, merge, codec) => ApplyParams(bitrate, pre, post, merge, Picked(codec), save: false),
-            Committed = (bitrate, pre, post, merge, codec) => ApplyParams(bitrate, pre, post, merge, Picked(codec)),
+            Changed = (bitrate, pre, post, merge, fps, codec) => ApplyParams(bitrate, pre, post, merge, fps, Picked(codec), save: false),
+            Committed = (bitrate, pre, post, merge, fps, codec) => ApplyParams(bitrate, pre, post, merge, fps, Picked(codec)),
         };
         f.FormClosed += (_, _) => _paramsForm = null;
 
@@ -737,7 +741,7 @@ internal sealed class TrayApp : ApplicationContext
     private VideoCodec? Picked(VideoCodec fromPanel) =>
         _paramsForm?.TakeCodecPick() == true ? fromPanel : (VideoCodec?)null;
 
-    private void ApplyParams(int bitrate, int preRoll, int postRoll, int merge,
+    private void ApplyParams(int bitrate, int preRoll, int postRoll, int merge, int fps,
         VideoCodec? pickedCodec = null, bool save = true)
     {
         // 换编码必须重开采集：编码器和环形分片都是按编码建的，混着用会出现
@@ -763,6 +767,9 @@ internal sealed class TrayApp : ApplicationContext
         _capture.PostRollSec = Math.Clamp(postRoll, 0, CapturePolicy.RollMax);
         _detect.MergeSec = Math.Clamp(merge, 0, CapturePolicy.MergeMax);
 
+        // 帧率也存进配置（_fps 是运行时的那份，StartCapture 读它）
+        var fpsWant = Math.Clamp(fps, CapturePolicy.FpsMin, CapturePolicy.FpsMax);
+
         try { _cap?.SetBitrate(_capture.BitrateBps); }
         catch (Exception ex) { Log.Write("[tray] 改码率失败: " + ex.Message); }
 
@@ -775,12 +782,18 @@ internal sealed class TrayApp : ApplicationContext
         try { _cap?.SetMergeMs(_detect.MergeSec * 1000); }
         catch (Exception ex) { Log.Write("[tray] 改合并窗口失败: " + ex.Message); }
 
-        // 编码换了且正在录：停一下再起（StartCapture 里会读到新的 _capture.Codec）
-        if (codecChanged && _cap is not null)
+        // 帧率换了且正在录：停一下再起。帧池容量、VideoProcessor 的帧率协商、GOP
+        // 都是开播时按帧率建的，中途改等于让半新半旧的资源一起跑。
+        bool fpsChanged = fpsWant != _fps;
+        _fps = fpsWant;
+        _capture.Fps = fpsWant;
+
+        if ((codecChanged || fpsChanged) && _cap is not null)
         {
-            Log.Write($"[params] 编码切到 {VideoCodecs.Label(_capture.Codec)}，重开采集");
+            Log.Write($"[params] 编码切到 {VideoCodecs.Label(_capture.Codec)}" +
+                      (fpsChanged ? $"，帧率 {fpsWant}fps" : "") + "，重开采集");
             try { StopCapture(); StartCapture(); }
-            catch (Exception ex) { Log.Write("[tray] 换编码时重开采集失败: " + ex.Message); }
+            catch (Exception ex) { Log.Write("[tray] 换编码/帧率时重开采集失败: " + ex.Message); }
         }
 
         if (save)

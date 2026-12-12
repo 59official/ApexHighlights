@@ -10,7 +10,7 @@ namespace ApexHighlights;
 /// </summary>
 internal sealed class ParamsForm : Form
 {
-    private const int W = 520, H = 452, PadX = 24, TitleH = 60;
+    private const int W = 520, H = 540, PadX = 24, TitleH = 60;
 
     // 面板里的尺寸都是按 96 DPI 写的「设计像素」，实际窗口按当前 DPI 放大——
     // 不这么做的话，125% 缩放时字号自动变大、矩形还是老尺寸，副标题就会被切掉上半截
@@ -22,19 +22,20 @@ internal sealed class ParamsForm : Form
     private readonly ParamSlider _pre = new();
     private readonly ParamSlider _post = new();
     private readonly ParamSlider _merge = new();
+    private readonly ParamSlider _fps = new();
 
-    /// <summary>拖动中值变了：只该拿去改采集器（立刻看到效果），别写盘。参数：码率 / 前摇 / 后摇 / 合并。</summary>
-    public Action<int, int, int, int, VideoCodec>? Changed;
+    /// <summary>拖动中值变了：只该拿去改采集器（立刻看到效果），别写盘。参数：码率 / 前摇 / 后摇 / 合并 / 帧率。</summary>
+    public Action<int, int, int, int, int, VideoCodec>? Changed;
 
     /// <summary>松手了（或键盘调完、点了恢复默认）：这时候才写盘。</summary>
-    public Action<int, int, int, int, VideoCodec>? Committed;
+    public Action<int, int, int, int, int, VideoCodec>? Committed;
 
     private readonly int _defBitrate, _defPre, _defPost, _defMerge;
 
     private readonly CodecPicker _codec = new();
 
     public ParamsForm(int bitrate, int preRoll, int postRoll, int merge, VideoCodec codec = CapturePolicy.DefaultCodec,
-                      int bitrateMin = CapturePolicy.BitrateMin, int bitrateMax = CapturePolicy.BitrateMax)
+                      int bitrateMin = CapturePolicy.BitrateMin, int bitrateMax = CapturePolicy.BitrateMax, int fps = 60)
     {
         _defBitrate = 30;
         _defPre = 15;
@@ -70,10 +71,16 @@ internal sealed class ParamsForm : Form
         _merge.Min = 0; _merge.Max = CapturePolicy.MergeMax; _merge.Step = 1; _merge.Value = merge;
         _merge.Format = v => v == 0 ? "0s（每次命中各出一段）" : v + "s";
 
+        // 帧率上限 320：用户明确要的档位。真正的天花板是游戏窗口的刷新率 ——
+        // 窗口跑 60Hz 的话设 320 也只录到 60，码率是 Mbps（每秒总量），帧率翻倍等于
+        // 每帧分到的码率减半，所以副标题里提醒一句。
+        _fps.Label = "录制帧率（fps）";
+        _fps.Min = 30; _fps.Max = 320; _fps.Step = 1; _fps.Value = Math.Clamp(fps, 30, 320);
+
         _codec.Label = "视频编码";
         _codec.Value = codec;
 
-        var sliders = new[] { _bitrate, _pre, _post, _merge };
+        var sliders = new[] { _bitrate, _pre, _post, _merge, _fps };
         for (int i = 0; i < sliders.Length; i++)
         {
             var s = sliders[i];
@@ -83,8 +90,8 @@ internal sealed class ParamsForm : Form
             Controls.Add(s);
         }
 
-        // 第五行不是滑杆：两个互斥的胶囊（H.264 / HEVC）
-        _codec.SetBounds(Si(PadX), Si(TitleH + 10 + 4 * 60), Si(W - PadX * 2), Si(48));
+        // 第六行不是滑杆：两个互斥的胶囊（H.264 / HEVC）
+        _codec.SetBounds(Si(PadX), Si(TitleH + 10 + 5 * 60), Si(W - PadX * 2), Si(48));
         _codec.Changed += _ => { CodecWasPicked = true; Commit(); };   // 编码是离散选择，点了就落盘
         Controls.Add(_codec);
 
@@ -95,6 +102,7 @@ internal sealed class ParamsForm : Form
             _pre.Value = _defPre;
             _post.Value = _defPost;
             _merge.Value = _defMerge;
+            _fps.Value = 60;
             _codec.Value = CapturePolicy.DefaultCodec;
             Fire();
             Commit();          // 恢复默认是明确动作，立刻落盘
@@ -221,18 +229,19 @@ internal sealed class ParamsForm : Form
     }
 
     // ── 自检用（--ui-test 走这几个口子，不去摸私有字段）──────────────────────
-    internal (int Bitrate, int Pre, int Post, int Merge, VideoCodec Codec) Values =>
-        (_bitrate.Value, _pre.Value, _post.Value, _merge.Value, _codec.Value);
+    internal (int Bitrate, int Pre, int Post, int Merge, int Fps, VideoCodec Codec) Values =>
+        (_bitrate.Value, _pre.Value, _post.Value, _merge.Value, _fps.Value, _codec.Value);
 
     internal VideoCodec CodecValue => _codec.Value;
 
     /// <summary>等价于用户把四根滑杆各拖到某处：改值并按一次面板的回调。</summary>
-    internal void TestSet(int bitrate, int pre, int post, int merge, VideoCodec codec = VideoCodec.H264)
+    internal void TestSet(int bitrate, int pre, int post, int merge, int fps = 60, VideoCodec codec = VideoCodec.H264)
     {
         _bitrate.Value = bitrate;
         _pre.Value = pre;
         _post.Value = post;
         _merge.Value = merge;
+        _fps.Value = fps;
         _codec.SetValueSilently(codec);   // 静默改：点胶囊算「一次完成的动作」会顺带落盘，自检时不该触发
         Fire();
     }
@@ -246,9 +255,9 @@ internal sealed class ParamsForm : Form
     internal bool TakeCodecPick() { var v = CodecWasPicked; CodecWasPicked = false; return v; }
 
     /// <summary>拖完一根滑杆就往外报一次，立刻生效（用户说了实时生效，不要「保存」按钮）。</summary>
-    private void Fire() => Changed?.Invoke(_bitrate.Value, _pre.Value, _post.Value, _merge.Value, _codec.Value);
+    private void Fire() => Changed?.Invoke(_bitrate.Value, _pre.Value, _post.Value, _merge.Value, _fps.Value, _codec.Value);
 
-    private void Commit() => Committed?.Invoke(_bitrate.Value, _pre.Value, _post.Value, _merge.Value, _codec.Value);
+    private void Commit() => Committed?.Invoke(_bitrate.Value, _pre.Value, _post.Value, _merge.Value, _fps.Value, _codec.Value);
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -268,7 +277,7 @@ internal sealed class ParamsForm : Form
 
         int subY = titleY + titleH + Si(2);
         int subH = TextRenderer.MeasureText(g, "拖完立刻生效，不用保存", UiKit.F9, new Size(int.MaxValue, int.MaxValue), tf).Height;
-        TextRenderer.DrawText(g, "拖完立刻生效，不用保存", UiKit.F9,
+        TextRenderer.DrawText(g, "拖完立刻生效；帧率调高时码率也建议调高", UiKit.F9,
             new Rectangle(padX, subY, textW, subH), UiKit.Dim, tf);
 
         // 右上角关闭：画一个 ✕，命中区域在 OnMouseDown 里判
